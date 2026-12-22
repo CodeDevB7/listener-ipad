@@ -1,2 +1,0 @@
-pyaudiowpatch>=0.2.12.6
-numpy>=1.24.0

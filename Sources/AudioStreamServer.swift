@@ -518,9 +518,15 @@ final class AudioStreamServer: ObservableObject {
     }
 
     private func sendControlResponse(_ conn: NWConnection) {
-        let volStr = String(format: "%.2f", volume)
-        let json = "{"name":"\(deviceName)","volume":\(volStr),"muted":\(isMuted),"preset":"\(selectedPreset.rawValue)","connected":\(isConnected),"codec":"\(activeCodec.rawValue)"}"
-        let body = Data(json.utf8)
+        let payload: [String: Any] = [
+            "name": deviceName,
+            "volume": Double(String(format: "%.2f", volume)) ?? 1.0,
+            "muted": isMuted,
+            "preset": selectedPreset.rawValue,
+            "connected": isConnected,
+            "codec": activeCodec.rawValue
+        ]
+        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
         let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
