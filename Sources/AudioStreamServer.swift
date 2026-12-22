@@ -41,14 +41,10 @@ final class AudioStreamServer: ObservableObject {
     @Published var audioLevel: Float = 0.0
     @Published var spectrumBars: [Float] = Array(repeating: 0.05, count: 16)
 
-    @Published var volume: Float = 1.0 {
-        didSet {
-            engine.mainMixerNode.outputVolume = isMuted ? 0.0 : volume
-        }
-    }
+    @Published var volume: Float = AVAudioSession.sharedInstance().outputVolume
     @Published var isMuted: Bool = false {
         didSet {
-            engine.mainMixerNode.outputVolume = isMuted ? 0.0 : volume
+            engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
         }
     }
     @Published var selectedPreset: EQPreset = .flat
@@ -108,6 +104,20 @@ final class AudioStreamServer: ObservableObject {
         setupAudioSession()
         setupAudioEngine()
         refreshIPAddress()
+        self.volume = SystemVolumeController.shared.currentSystemVolume
+        SystemVolumeController.shared.onSystemVolumeChanged = { [weak self] newVol in
+            self?.volume = newVol
+        }
+    }
+
+    func setSystemVolume(_ value: Float) {
+        let clamped = max(0.0, min(1.0, value))
+        self.volume = clamped
+        SystemVolumeController.shared.setSystemVolume(clamped)
+    }
+
+    func adjustSystemVolume(by delta: Float) {
+        setSystemVolume(SystemVolumeController.shared.currentSystemVolume + delta)
     }
 
     deinit {
@@ -163,7 +173,7 @@ final class AudioStreamServer: ObservableObject {
         engine.attach(eqNode)
         engine.connect(playerNode, to: eqNode, format: audioFormat)
         engine.connect(eqNode, to: engine.mainMixerNode, format: audioFormat)
-        engine.mainMixerNode.outputVolume = volume
+        engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
         startEngineIfNeeded()
     }
 
@@ -495,7 +505,11 @@ final class AudioStreamServer: ObservableObject {
                         switch item.name {
                         case "volume":
                             if let v = Float(item.value ?? "") {
-                                self.volume = max(0.0, min(1.0, v))
+                                self.setSystemVolume(v)
+                            }
+                        case "delta":
+                            if let d = Float(item.value ?? "") {
+                                self.adjustSystemVolume(by: d)
                             }
                         case "muted":
                             self.isMuted = (item.value == "1" || item.value == "true")

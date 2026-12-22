@@ -32,6 +32,10 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
+            SystemVolumeBridge()
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+
             LinearGradient(
                 gradient: Gradient(colors: nightMode
                     ? [Color.black, Color(red: 0.05, green: 0.02, blue: 0.01)]
@@ -210,8 +214,14 @@ struct ContentView: View {
                                     .foregroundColor(server.isMuted ? .red : accentColor)
                                     .frame(width: 34)
                             }
-                            Slider(value: $server.volume, in: 0...1)
-                                .accentColor(accentColor)
+                            Slider(
+                                value: Binding(
+                                    get: { server.volume },
+                                    set: { server.setSystemVolume($0) }
+                                ),
+                                in: 0...1
+                            )
+                            .accentColor(accentColor)
                             Text("\(Int(server.volume * 100))%")
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundColor(.gray)
