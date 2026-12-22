@@ -1,42 +1,22 @@
-# Listener — iPad Wi-Fi Speaker Dock
+# Listener v2.0 — iPad Wi-Fi Smart Speaker Dock
 
 ## What It Does
-**Listener** is a native iPadOS (15.0+) app that turns an older iPad (such as an iPad Air 2) into a **wireless Wi-Fi speaker dock**. Once installed, simply open the app to put the iPad into standby mode and receive audio wirelessly from Windows PCs or Android phones—no cables or terminal sessions required.
+**Listener** is a native iPadOS (15.0+) app that turns an older iPad (such as an iPad Air 2) into a **wireless Wi-Fi smart speaker dock** with auto-discovery, a 5-band Equalizer, a StandBy-style digital clock with live spectrum visualizer, Night Mode, remote volume/EQ control, and bandwidth-saving compression.
 
 ## How It Works
-1. **Local Audio Server on iPad (`AudioStreamServer.swift`):** On launch, the app starts a local TCP server on port `50005` using Apple's built-in `Network.framework` (`NWListener`) and displays the iPad's local Wi-Fi IP address (`en0`) directly on screen.
-2. **Real-Time Audio Streaming:** A sender (Windows PC or the Android **Listener Sender** app) captures system audio and streams raw **16-bit Little-Endian PCM, 48 kHz, Stereo** audio over TCP (`TCP_NODELAY`) for low latency.
-3. **Low-Latency Playback & Background Audio:** The iPad converts incoming PCM chunks into `AVAudioPCMBuffer` and plays them in real time through `AVAudioEngine`. A bounded buffer queue prevents latency drift, and `UIBackgroundModes (audio)` keeps audio playing even when the screen is locked.
-4. **No-Mac Build Pipeline:** The included GitHub Actions workflow (`.github/workflows/build.yml`) runs on `macos-latest` with `xcodegen` to compile an unsigned `Listener.ipa` ready for jailbroken or TrollStore devices.
+1. **Bonjour / mDNS Auto-Discovery:** Advertises `_listenerspeaker._tcp` over local Wi-Fi so Android and Windows senders find the iPad automatically without typing IP addresses.
+2. **Dual-Mode Audio Receiver (Port `50005`):** Accepts either **Lossless PCM** (`PCM1`, 48 kHz Stereo 16-bit, ~1.5 Mbps) or **Bandwidth Saver IMA ADPCM 4:1** (`ADP1`, ~384 kbps) over TCP (`TCP_NODELAY`) and remains backward compatible with raw PCM streams.
+3. **5-Band EQ & Live Visualizer (`AVAudioEngine`):** Routes audio through `AVAudioUnitEQ` (60 Hz, 230 Hz, 910 Hz, 3.6 kHz, 12 kHz) with built-in presets (*Flat, Bass Boost, Vocal, Warm, Treble*) and computes a real-time 16-bar frequency spectrum.
+4. **Remote Control API (Port `50006`):** Runs a lightweight local HTTP server (`GET /status` and `GET /set?volume=&muted=&preset=`) so Android and Windows senders can adjust iPad volume, mute, and EQ remotely.
+5. **Smart Dock & Background Audio:** Features a large digital clock, Night Mode screen dimming, and `UIBackgroundModes (audio)` so playback continues even with the screen off.
 
-## Package Contents
-- `project.yml` & `Sources/` — Swift source code for the **Listener** app (SwiftUI, `Network.framework`, `AVFoundation`).
-- `.github/workflows/build.yml` — GitHub Actions workflow to build `Listener.ipa`.
-- `windows_sender/` — Python script to capture and stream Windows system audio via WASAPI Loopback.
-
-## Build `.ipa` via GitHub CLI (`gh`)
-Extract the archive to a local folder (make sure `project.yml`, `Sources/`, and `.github/` are at the root), then run:
+## Build & Release via GitHub CLI (`gh`)
+Push to `main` to build an artifact, or push a version tag (`v2.0.0`) to automatically publish `Listener.ipa` to **GitHub Releases**:
 ```bash
-git init
 git add .
-git commit -m "Initial commit Listener iPad"
-git branch -M main
-gh repo create listener-ipad --public --source=. --remote=origin --push
+git commit -m "Upgrade Listener to v2.0"
+git push
+git tag v2.0.0
+git push origin v2.0.0
 gh run watch
-gh run download --name Listener-iPadOS-IPA
 ```
-
-## Install on iPad (iPadOS 15 Jailbreak)
-- **Recommended (TrollStore):** Transfer `Listener.ipa` to your iPad and open/share it in **TrollStore** for permanent signing (persists across reboots).
-- **Alternative (Filza + AppSync Unified):** Make sure **AppSync Unified** is installed, then tap `Listener.ipa` in Filza and choose **Install**.
-
-## Usage
-1. Connect your iPad and sender device to the **same Wi-Fi network**.
-2. Open **Listener** on your iPad and tap **Allow** when prompted for *Local Network* access.
-3. Note the IP address displayed on screen (e.g., `192.168.1.15`).
-4. **From Windows:** Open a terminal inside `windows_sender` and run:
-   ```bash
-   pip install -r requirements.txt
-   python sender.py 192.168.1.15
-   ```
-5. **From Android:** Open the companion **Listener Sender** app and enter the same iPad IP address.

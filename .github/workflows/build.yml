@@ -3,7 +3,11 @@ name: Build Listener IPA (Unsigned)
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-ipa:
@@ -46,3 +50,9 @@ jobs:
         with:
           name: Listener-iPadOS-IPA
           path: Listener.ipa
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Listener.ipa
