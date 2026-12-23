@@ -17,13 +17,15 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1</string>
+    <string>2.2</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Listener uses your local Wi-Fi network to advertise itself and receive wireless audio streams from your PC or phone.</string>
+    <string>Listener uses your local Wi-Fi network to advertise itself and stream wireless audio and microphone input with your PC or phone.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Listener uses the iPad microphone when External Mic mode is enabled to send clear voice audio (with echo and noise cancellation) to your PC over Wi-Fi.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_listenerspeaker._tcp</string>

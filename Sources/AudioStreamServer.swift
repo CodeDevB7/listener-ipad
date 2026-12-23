@@ -13,7 +13,6 @@ enum EQPreset: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// 5-band gains in dB: [60Hz, 230Hz, 910Hz, 3.6kHz, 12kHz]
     var gains: [Float] {
         switch self {
         case .flat:      return [0, 0, 0, 0, 0]
@@ -27,31 +26,42 @@ enum EQPreset: String, CaseIterable, Identifiable {
 
 enum StreamCodec: String {
     case pcm = "PCM Lossless"
-    case adpcm = "ADPCM 4:1 Hemat"
+    case adpcm = "ADPCM 4:1"
 }
 
 final class AudioStreamServer: ObservableObject {
     @Published var isListening: Bool = false
     @Published var isConnected: Bool = false
-    @Published var statusText: String = "Memulai..."
+    @Published var statusText: String = LocalizationManager.shared.t("status_starting")
     @Published var clientAddress: String = "-"
-    @Published var ipAddress: String = "Mencari IP..."
+    @Published var ipAddress: String = LocalizationManager.shared.t("ip_searching")
     @Published var deviceName: String = UIDevice.current.name
     @Published var activeCodec: StreamCodec = .pcm
     @Published var audioLevel: Float = 0.0
-    @Published var spectrumBars: [Float] = Array(repeating: 0.05, count: 16)
+    @Published var spectrumBars: [Float] = Array(repeating: 0.06, count: 16)
 
+    // Real iPadOS Control Center system volume
     @Published var volume: Float = AVAudioSession.sharedInstance().outputVolume
     @Published var isMuted: Bool = false {
         didSet {
+            engineLock.lock()
             engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
+            engineLock.unlock()
         }
     }
+
+    // External Mic Mode (OFF by default to preserve pure .playback music quality)
+    @Published var micEnabled: Bool = false
+    @Published var micClientConnected: Bool = false
+    @Published var micLevel: Float = 0.0
+    @Published var micStatusText: String = LocalizationManager.shared.t("mic_off_status")
+
     @Published var selectedPreset: EQPreset = .flat
     @Published var eqGains: [Float] = [0, 0, 0, 0, 0]
 
     let audioPort: UInt16
     let controlPort: UInt16
+    let micPort: UInt16
     let eqFrequencies: [Float] = [60, 230, 910, 3600, 12000]
 
     private let sampleRate: Double = 48000.0
@@ -60,31 +70,55 @@ final class AudioStreamServer: ObservableObject {
     private var pcmChunkBytes: Int { Int(framesPerBuffer) * Int(channels) * MemoryLayout<Int16>.size }
     private var adpcmChunkBytes: Int { Int(framesPerBuffer) }
 
+    // Audio engine & synchronization
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let eqNode = AVAudioUnitEQ(numberOfBands: 5)
+    private let engineLock = NSLock()
+    private var isReconfiguringEngine: Bool = false
     private var audioFormat: AVAudioFormat!
+    private var micTargetFormat: AVAudioFormat!
+    private var micTapInstalled: Bool = false
+    private var voiceProcessingActive: Bool = false
 
+    // Network listeners & connections
     private var audioListener: NWListener?
     private var controlListener: NWListener?
+    private var micListener: NWListener?
     private var activeConnection: NWConnection?
+    private var activeMicConnection: NWConnection?
+    private var pathMonitor: NWPathMonitor?
+
     private let networkQueue = DispatchQueue(label: "com.local.listener.network", qos: .userInteractive)
     private let controlQueue = DispatchQueue(label: "com.local.listener.control", qos: .utility)
+    private let micQueue = DispatchQueue(label: "com.local.listener.mic", qos: .userInteractive)
+    private let monitorQueue = DispatchQueue(label: "com.local.listener.pathmonitor", qos: .utility)
 
+    // Speaker receive state (accessed strictly on networkQueue)
     private var receiveBuffer = Data()
     private var headerChecked: Bool = false
     private var streamIsAdpcm: Bool = false
     private let adpcmDecoder = StereoIMAAdpcmDecoder()
-
     private var pendingBuffers: Int = 0
+    private var playbackGeneration: UInt64 = 0
     private let maxPendingBuffers: Int = 8
 
-    // Precomputed Goertzel coefficients for 16 logarithmically spaced visualizer bands
-    private let bandCoeffs: [Float]
+    // Mic backpressure state (accessed strictly on micQueue)
+    private var inFlightMicSends: Int = 0
+    private let maxInFlightMicSends: Int = 4
 
-    init(audioPort: UInt16 = 50005, controlPort: UInt16 = 50006) {
+    // UI update throttling (~24 FPS max to keep A8X/iPad Air 2 cool & smooth)
+    private var lastSpectrumUIUpdate: CFAbsoluteTime = 0
+    private var lastMicUIUpdate: CFAbsoluteTime = 0
+    private let uiMinInterval: CFAbsoluteTime = 0.042
+
+    private let bandCoeffs: [Float]
+    private var observers: [NSObjectProtocol] = []
+
+    init(audioPort: UInt16 = 50005, controlPort: UInt16 = 50006, micPort: UInt16 = 50007) {
         self.audioPort = audioPort
         self.controlPort = controlPort
+        self.micPort = micPort
 
         let visFreqs: [Double] = [
             60, 90, 130, 190, 280, 400, 600, 900,
@@ -101,14 +135,77 @@ final class AudioStreamServer: ObservableObject {
             interleaved: false
         )!
 
-        setupAudioSession()
+        self.micTargetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 48000.0,
+            channels: 1,
+            interleaved: true
+        )!
+
+        setupAudioSession(forMic: false)
         setupAudioEngine()
+        setupAudioNotifications()
+        startNetworkPathMonitor()
         refreshIPAddress()
+
         self.volume = SystemVolumeController.shared.currentSystemVolume
         SystemVolumeController.shared.onSystemVolumeChanged = { [weak self] newVol in
             self?.volume = newVol
         }
     }
+
+    deinit {
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        observers.removeAll()
+        pathMonitor?.cancel()
+        stop()
+    }
+
+    // MARK: - Network Path Monitor & IP Discovery
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            self?.refreshIPAddress()
+        }
+        monitor.start(queue: monitorQueue)
+        self.pathMonitor = monitor
+    }
+
+    func refreshLocalizedStatuses() {
+        DispatchQueue.main.async {
+            if self.isConnected {
+                self.statusText = LocalizationManager.shared.t("status_connected")
+            } else if self.isListening {
+                self.statusText = LocalizationManager.shared.t("status_standby")
+            } else {
+                self.statusText = LocalizationManager.shared.t("status_stopped")
+            }
+            if !self.micEnabled {
+                self.micStatusText = LocalizationManager.shared.t("mic_off_status")
+            } else if self.micClientConnected {
+                self.micStatusText = self.voiceProcessingActive
+                    ? LocalizationManager.shared.t("mic_connected_aec")
+                    : LocalizationManager.shared.t("mic_connected_std")
+            } else {
+                self.micStatusText = self.voiceProcessingActive
+                    ? LocalizationManager.shared.t("mic_active_aec")
+                    : LocalizationManager.shared.t("mic_active_std")
+            }
+            self.refreshIPAddress()
+        }
+    }
+
+    func refreshIPAddress() {
+        let ip = Self.getWiFiIPAddress() ?? LocalizationManager.shared.t("ip_no_wifi")
+        DispatchQueue.main.async {
+            self.ipAddress = ip
+        }
+    }
+
+    // MARK: - System Volume & EQ Controls
 
     func setSystemVolume(_ value: Float) {
         let clamped = max(0.0, min(1.0, value))
@@ -120,37 +217,339 @@ final class AudioStreamServer: ObservableObject {
         setSystemVolume(SystemVolumeController.shared.currentSystemVolume + delta)
     }
 
-    deinit {
-        stop()
-    }
-
-    func refreshIPAddress() {
-        let ip = Self.getWiFiIPAddress() ?? "Wi-Fi tidak terhubung"
-        DispatchQueue.main.async {
-            self.ipAddress = ip
-        }
-    }
-
     func applyPreset(_ preset: EQPreset) {
         selectedPreset = preset
         let gains = preset.gains
         eqGains = gains
+        engineLock.lock()
         for i in 0..<min(eqNode.bands.count, gains.count) {
             eqNode.bands[i].gain = gains[i]
         }
+        engineLock.unlock()
     }
 
     func setBandGain(index: Int, gain: Float) {
         guard index >= 0 && index < eqNode.bands.count else { return }
         let clamped = max(-12.0, min(12.0, gain))
         eqGains[index] = clamped
+        engineLock.lock()
         eqNode.bands[index].gain = clamped
+        engineLock.unlock()
     }
 
-    private func setupAudioSession() {
+    // MARK: - Audio Interruption & Configuration Recovery
+
+    private func setupAudioNotifications() {
+        let nc = NotificationCenter.default
+
+        let interObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            self?.handleAudioInterruption(note)
+        }
+
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            self?.handleRouteChange(note)
+        }
+
+        let cfgObs = nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            if !self.isReconfiguringEngine {
+                self.reconfigureAudioPipeline(forMic: self.micEnabled)
+            }
+        }
+
+        observers = [interObs, routeObs, cfgObs]
+    }
+
+    private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+
+        if type == .ended {
+            reconfigureAudioPipeline(forMic: micEnabled)
+        }
+    }
+
+    private func handleRouteChange(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal) else { return }
+
+        if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable {
+            if !isReconfiguringEngine {
+                reconfigureAudioPipeline(forMic: micEnabled)
+            }
+        }
+    }
+
+    // MARK: - External Mic Toggle (Hardware Echo & Noise Cancellation)
+
+    func setMicEnabled(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            if enabled == self.micEnabled { return }
+            if enabled {
+                AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        if granted {
+                            self.enableMicPipeline()
+                        } else {
+                            self.micEnabled = false
+                            self.micStatusText = LocalizationManager.shared.t("mic_denied")
+                        }
+                    }
+                }
+            } else {
+                self.disableMicPipeline()
+            }
+        }
+    }
+
+    private func enableMicPipeline() {
+        reconfigureAudioPipeline(forMic: true)
+        startMicListener()
+        micEnabled = true
+        if voiceProcessingActive {
+            micStatusText = LocalizationManager.shared.t("mic_active_aec")
+        } else {
+            micStatusText = LocalizationManager.shared.t("mic_active_std")
+        }
+    }
+
+    private func disableMicPipeline() {
+        stopMicListener()
+        reconfigureAudioPipeline(forMic: false)
+        micEnabled = false
+        micClientConnected = false
+        micLevel = 0.0
+        micStatusText = LocalizationManager.shared.t("mic_off_status")
+    }
+
+    /// Safely tears down, reconfigures AVAudioSession + VoiceProcessingIO + graph connections, and restarts the engine.
+    private func reconfigureAudioPipeline(forMic: Bool) {
+        engineLock.lock()
+        isReconfiguringEngine = true
+
+        if micTapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            micTapInstalled = false
+        }
+
+        playerNode.stop()
+        engine.stop()
+
+        // Advance playback generation on networkQueue so stale completion callbacks are ignored
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.playbackGeneration &+= 1
+            self.pendingBuffers = 0
+        }
+
+        // Toggle hardware AEC + Noise Suppression while engine is stopped
+        // Guard with (forMic || voiceProcessingActive) so pure music mode never touches inputNode
+        var vpOk = false
+        if forMic || voiceProcessingActive {
+            if #available(iOS 13.0, *) {
+                do {
+                    try engine.inputNode.setVoiceProcessingEnabled(forMic)
+                    vpOk = forMic
+                } catch {
+                    vpOk = false
+                }
+            }
+        }
+        voiceProcessingActive = vpOk
+
+        // Switch audio session cleanly
+        setupAudioSession(forMic: forMic)
+
+        // Rebuild graph connections so CoreAudio negotiates output format cleanly after RemoteIO <-> VoiceProcessingIO switch
+        engine.disconnectNodeOutput(playerNode)
+        engine.disconnectNodeOutput(eqNode)
+        engine.disconnectNodeOutput(engine.mainMixerNode)
+
+        engine.connect(playerNode, to: eqNode, format: audioFormat)
+        engine.connect(eqNode, to: engine.mainMixerNode, format: audioFormat)
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
+
+        // Install mic tap AFTER VoiceProcessingIO & AVAudioSession are configured
+        if forMic {
+            let inputNode = engine.inputNode
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            if hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
+               let converter = AVAudioConverter(from: hwFormat, to: micTargetFormat) {
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+                    self?.handleMicAudioBuffer(buffer, converter: converter, hwRate: hwFormat.sampleRate)
+                }
+                micTapInstalled = true
+            }
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+            playerNode.play()
+        } catch {
+            updateStatus("Audio engine error: \(error.localizedDescription)")
+        }
+
+        isReconfiguringEngine = false
+        engineLock.unlock()
+    }
+
+    private func handleMicAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, hwRate: Double) {
+        let ratio = 48000.0 / hwRate
+        let outFrames = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 256)
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: micTargetFormat, frameCapacity: outFrames) else { return }
+
+        var error: NSError?
+        var consumed = false
+        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        if status == .error || error != nil {
+            converter.reset()
+            return
+        }
+
+        let frames = Int(outBuffer.frameLength)
+        guard frames > 0, let int16Ptr = outBuffer.int16ChannelData?[0] else { return }
+
+        // Throttle UI mic level meter to ~24 FPS
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastMicUIUpdate >= uiMinInterval {
+            lastMicUIUpdate = now
+            var peak: Int32 = 0
+            for i in 0..<frames {
+                let v = abs(Int32(int16Ptr[i]))
+                if v > peak { peak = v }
+            }
+            let level = min(1.0, Float(peak) / 24000.0)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.micLevel = self.micLevel * 0.4 + level * 0.6
+            }
+        }
+
+        let byteCount = frames * MemoryLayout<Int16>.size
+        let data = Data(bytes: int16Ptr, count: byteCount)
+
+        micQueue.async { [weak self] in
+            guard let self = self, let conn = self.activeMicConnection else { return }
+            // Drop frames if network is congested to prevent latency accumulation & memory growth
+            if self.inFlightMicSends >= self.maxInFlightMicSends {
+                return
+            }
+            self.inFlightMicSends += 1
+            conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+                self?.micQueue.async {
+                    guard let self = self else { return }
+                    self.inFlightMicSends = max(0, self.inFlightMicSends - 1)
+                }
+            })
+        }
+    }
+
+    private func startMicListener() {
+        micQueue.async { [weak self] in
+            guard let self = self, self.micListener == nil else { return }
+            do {
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.noDelay = true
+                let params = NWParameters(tls: nil, tcp: tcpOptions)
+                params.allowLocalEndpointReuse = true
+                guard let nwPort = NWEndpoint.Port(rawValue: self.micPort) else { return }
+                let listener = try NWListener(using: params, on: nwPort)
+                listener.newConnectionHandler = { [weak self] conn in
+                    self?.handleNewMicConnection(conn)
+                }
+                listener.start(queue: self.micQueue)
+                self.micListener = listener
+            } catch {
+                DispatchQueue.main.async {
+                    self.micStatusText = "Mic port error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func stopMicListener() {
+        micQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeMicConnection?.cancel()
+            self.activeMicConnection = nil
+            self.micListener?.cancel()
+            self.micListener = nil
+            self.inFlightMicSends = 0
+        }
+    }
+
+    private func handleNewMicConnection(_ conn: NWConnection) {
+        activeMicConnection?.cancel()
+        activeMicConnection = conn
+        inFlightMicSends = 0
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                DispatchQueue.main.async {
+                    self.micClientConnected = true
+                    self.micStatusText = self.voiceProcessingActive
+                        ? LocalizationManager.shared.t("mic_connected_aec")
+                        : LocalizationManager.shared.t("mic_connected_std")
+                }
+            case .failed, .cancelled:
+                if self.activeMicConnection === conn {
+                    self.activeMicConnection = nil
+                    self.inFlightMicSends = 0
+                    DispatchQueue.main.async {
+                        self.micClientConnected = false
+                        if self.micEnabled {
+                            self.micStatusText = LocalizationManager.shared.t("mic_standby")
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: micQueue)
+    }
+
+    // MARK: - Audio Session & Engine Setup
+
+    private func setupAudioSession(forMic: Bool) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
+            try? session.setActive(false, options: [])
+            if forMic {
+                // Use .defaultToSpeaker so audio stays on iPad speakers while VoiceProcessingIO handles AEC
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+            } else {
+                // Pure high-quality stereo playback mode when mic is OFF
+                try session.setCategory(.playback, mode: .default, options: [])
+            }
             try session.setPreferredSampleRate(sampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
@@ -160,6 +559,7 @@ final class AudioStreamServer: ObservableObject {
     }
 
     private func setupAudioEngine() {
+        engineLock.lock()
         for i in 0..<eqNode.bands.count {
             let band = eqNode.bands[i]
             band.filterType = .parametric
@@ -173,16 +573,29 @@ final class AudioStreamServer: ObservableObject {
         engine.attach(eqNode)
         engine.connect(playerNode, to: eqNode, format: audioFormat)
         engine.connect(eqNode, to: engine.mainMixerNode, format: audioFormat)
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
-        startEngineIfNeeded()
+        engine.prepare()
+        do {
+            try engine.start()
+            playerNode.play()
+        } catch {
+            updateStatus("Audio engine error: \(error.localizedDescription)")
+        }
+        engineLock.unlock()
     }
 
-    private func startEngineIfNeeded() {
+    private func ensureEngineRunning() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        if isReconfiguringEngine { return }
         if !engine.isRunning {
             do {
+                engine.prepare()
                 try engine.start()
             } catch {
                 updateStatus("Audio engine error: \(error.localizedDescription)")
+                return
             }
         }
         if !playerNode.isPlaying {
@@ -190,84 +603,110 @@ final class AudioStreamServer: ObservableObject {
         }
     }
 
+    // MARK: - Server Lifecycle
+
     func start() {
         startAudioListener()
         startControlListener()
     }
 
     func stop() {
-        activeConnection?.cancel()
-        activeConnection = nil
-        audioListener?.cancel()
-        audioListener = nil
-        controlListener?.cancel()
-        controlListener = nil
-        receiveBuffer.removeAll(keepingCapacity: false)
+        stopMicListener()
+
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeConnection?.cancel()
+            self.activeConnection = nil
+            self.audioListener?.cancel()
+            self.audioListener = nil
+            self.receiveBuffer.removeAll(keepingCapacity: false)
+            self.playbackGeneration &+= 1
+            self.pendingBuffers = 0
+        }
+
+        controlQueue.async { [weak self] in
+            self?.controlListener?.cancel()
+            self?.controlListener = nil
+        }
+
+        engineLock.lock()
+        if micTapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            micTapInstalled = false
+        }
         playerNode.stop()
         engine.stop()
+        engineLock.unlock()
+
         DispatchQueue.main.async {
             self.isListening = false
             self.isConnected = false
+            self.micEnabled = false
+            self.micClientConnected = false
             self.clientAddress = "-"
             self.audioLevel = 0.0
-            self.spectrumBars = Array(repeating: 0.05, count: 16)
-            self.statusText = "Berhenti"
+            self.micLevel = 0.0
+            self.spectrumBars = Array(repeating: 0.06, count: 16)
+            self.statusText = LocalizationManager.shared.t("status_stopped")
         }
     }
 
+    // MARK: - Audio Stream TCP Server (Port 50005)
+
     private func startAudioListener() {
-        guard audioListener == nil else { return }
-        refreshIPAddress()
-        startEngineIfNeeded()
+        networkQueue.async { [weak self] in
+            guard let self = self, self.audioListener == nil else { return }
+            self.refreshIPAddress()
+            self.ensureEngineRunning()
 
-        do {
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcpOptions)
-            params.allowLocalEndpointReuse = true
+            do {
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.noDelay = true
+                let params = NWParameters(tls: nil, tcp: tcpOptions)
+                params.allowLocalEndpointReuse = true
 
-            guard let nwPort = NWEndpoint.Port(rawValue: audioPort) else { return }
-            let newListener = try NWListener(using: params, on: nwPort)
+                guard let nwPort = NWEndpoint.Port(rawValue: self.audioPort) else { return }
+                let newListener = try NWListener(using: params, on: nwPort)
 
-            // Advertise via Bonjour / mDNS for Auto-Discovery
-            newListener.service = NWListener.Service(
-                name: UIDevice.current.name,
-                type: "_listenerspeaker._tcp"
-            )
+                newListener.service = NWListener.Service(
+                    name: UIDevice.current.name,
+                    type: "_listenerspeaker._tcp"
+                )
 
-            newListener.stateUpdateHandler = { [weak self] state in
-                guard let self = self else { return }
-                switch state {
-                case .ready:
-                    DispatchQueue.main.async {
-                        self.isListening = true
-                        if !self.isConnected {
-                            self.statusText = "Standby — Menunggu koneksi..."
+                newListener.stateUpdateHandler = { [weak self] state in
+                    guard let self = self else { return }
+                    switch state {
+                    case .ready:
+                        DispatchQueue.main.async {
+                            self.isListening = true
+                            if !self.isConnected {
+                                self.statusText = LocalizationManager.shared.t("status_standby")
+                            }
                         }
+                    case .failed(let error):
+                        DispatchQueue.main.async {
+                            self.isListening = false
+                            self.statusText = "Server error: \(error.localizedDescription)"
+                        }
+                        self.restartAudioListenerAfterDelay()
+                    case .cancelled:
+                        DispatchQueue.main.async {
+                            self.isListening = false
+                        }
+                    default:
+                        break
                     }
-                case .failed(let error):
-                    DispatchQueue.main.async {
-                        self.isListening = false
-                        self.statusText = "Server error: \(error.localizedDescription)"
-                    }
-                    self.restartAudioListenerAfterDelay()
-                case .cancelled:
-                    DispatchQueue.main.async {
-                        self.isListening = false
-                    }
-                default:
-                    break
                 }
-            }
 
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleNewAudioConnection(connection)
-            }
+                newListener.newConnectionHandler = { [weak self] connection in
+                    self?.handleNewAudioConnection(connection)
+                }
 
-            newListener.start(queue: networkQueue)
-            self.audioListener = newListener
-        } catch {
-            updateStatus("Gagal buka port \(audioPort): \(error.localizedDescription)")
+                newListener.start(queue: self.networkQueue)
+                self.audioListener = newListener
+            } catch {
+                self.updateStatus("Gagal buka port \(self.audioPort): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -287,6 +726,7 @@ final class AudioStreamServer: ObservableObject {
         headerChecked = false
         streamIsAdpcm = false
         adpcmDecoder.reset()
+        playbackGeneration &+= 1
         pendingBuffers = 0
 
         let endpointDescription = "\(connection.endpoint)"
@@ -294,12 +734,12 @@ final class AudioStreamServer: ObservableObject {
             guard let self = self else { return }
             switch state {
             case .ready:
-                self.startEngineIfNeeded()
+                self.ensureEngineRunning()
                 DispatchQueue.main.async {
                     self.isConnected = true
                     self.clientAddress = endpointDescription
                     self.activeCodec = .pcm
-                    self.statusText = "Menerima audio"
+                    self.statusText = LocalizationManager.shared.t("status_connected")
                 }
                 self.receiveNextAudioChunk(from: connection)
             case .failed, .cancelled:
@@ -310,8 +750,8 @@ final class AudioStreamServer: ObservableObject {
                         self.isConnected = false
                         self.clientAddress = "-"
                         self.audioLevel = 0.0
-                        self.spectrumBars = Array(repeating: 0.05, count: 16)
-                        self.statusText = "Standby — Menunggu koneksi..."
+                        self.spectrumBars = Array(repeating: 0.06, count: 16)
+                        self.statusText = LocalizationManager.shared.t("status_standby")
                     }
                 }
             default:
@@ -352,7 +792,6 @@ final class AudioStreamServer: ObservableObject {
                 streamIsAdpcm = false
                 DispatchQueue.main.async { self.activeCodec = .pcm }
             } else {
-                // Backward compatibility with raw PCM v1 senders
                 streamIsAdpcm = false
                 DispatchQueue.main.async { self.activeCodec = .pcm }
             }
@@ -366,7 +805,6 @@ final class AudioStreamServer: ObservableObject {
 
             if pendingBuffers >= maxPendingBuffers {
                 if streamIsAdpcm {
-                    // Keep ADPCM predictor state in sync even if we drop audio playback
                     _ = adpcmDecoder.decode(chunk)
                 }
                 continue
@@ -431,56 +869,77 @@ final class AudioStreamServer: ObservableObject {
     }
 
     private func enqueueAndVisualize(pcmBuffer: AVAudioPCMBuffer, monoRef: UnsafeMutablePointer<Float>, frameCount: Int, peak: Float) {
-        // Compute 16-band spectrum via fast Goertzel on first 256 samples
-        let n = min(256, frameCount)
-        var bars = [Float](repeating: 0.05, count: 16)
-        for b in 0..<16 {
-            let coeff = bandCoeffs[b]
-            var s0: Float = 0
-            var s1: Float = 0
-            var s2: Float = 0
-            for i in 0..<n {
-                s0 = monoRef[i] + coeff * s1 - s2
-                s2 = s1
-                s1 = s0
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldUpdateUI = (now - lastSpectrumUIUpdate) >= uiMinInterval
+        var bars: [Float]? = nil
+
+        if shouldUpdateUI {
+            lastSpectrumUIUpdate = now
+            let n = min(256, frameCount)
+            var computed = [Float](repeating: 0.06, count: 16)
+            for b in 0..<16 {
+                let coeff = bandCoeffs[b]
+                var s0: Float = 0
+                var s1: Float = 0
+                var s2: Float = 0
+                for i in 0..<n {
+                    s0 = monoRef[i] + coeff * s1 - s2
+                    s2 = s1
+                    s1 = s0
+                }
+                let power = max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+                let mag = sqrt(power) / Float(n)
+                computed[b] = min(1.0, max(0.06, mag * 6.5))
             }
-            let power = max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
-            let mag = sqrt(power) / Float(n)
-            bars[b] = min(1.0, max(0.06, mag * 6.5))
+            bars = computed
         }
 
-        pendingBuffers += 1
-        playerNode.scheduleBuffer(pcmBuffer) { [weak self] in
-            self?.networkQueue.async {
-                guard let self = self else { return }
-                self.pendingBuffers = max(0, self.pendingBuffers - 1)
+        let gen = playbackGeneration
+        var scheduled = false
+
+        engineLock.lock()
+        if !isReconfiguringEngine && engine.isRunning {
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
+            pendingBuffers += 1
+            scheduled = true
+            playerNode.scheduleBuffer(pcmBuffer) { [weak self] in
+                self?.networkQueue.async {
+                    guard let self = self, self.playbackGeneration == gen else { return }
+                    self.pendingBuffers = max(0, self.pendingBuffers - 1)
+                }
             }
         }
+        engineLock.unlock()
 
-        DispatchQueue.main.async {
-            self.audioLevel = min(1.0, peak * 1.4)
-            for i in 0..<16 {
-                self.spectrumBars[i] = self.spectrumBars[i] * 0.45 + bars[i] * 0.55
+        if scheduled, let computedBars = bars {
+            DispatchQueue.main.async {
+                self.audioLevel = min(1.0, peak * 1.4)
+                for i in 0..<16 {
+                    self.spectrumBars[i] = self.spectrumBars[i] * 0.45 + computedBars[i] * 0.55
+                }
             }
         }
     }
 
-    // MARK: - Lightweight HTTP Remote Control Server (Port 50006)
+    // MARK: - Remote Control HTTP Server (Port 50006)
 
     private func startControlListener() {
-        guard controlListener == nil else { return }
-        do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            guard let nwPort = NWEndpoint.Port(rawValue: controlPort) else { return }
-            let listener = try NWListener(using: params, on: nwPort)
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handleControlConnection(conn)
+        controlQueue.async { [weak self] in
+            guard let self = self, self.controlListener == nil else { return }
+            do {
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                guard let nwPort = NWEndpoint.Port(rawValue: self.controlPort) else { return }
+                let listener = try NWListener(using: params, on: nwPort)
+                listener.newConnectionHandler = { [weak self] conn in
+                    self?.handleControlConnection(conn)
+                }
+                listener.start(queue: self.controlQueue)
+                self.controlListener = listener
+            } catch {
             }
-            listener.start(queue: controlQueue)
-            self.controlListener = listener
-        } catch {
-            // Non-fatal if control port fails
         }
     }
 
@@ -513,8 +972,12 @@ final class AudioStreamServer: ObservableObject {
                             }
                         case "muted":
                             self.isMuted = (item.value == "1" || item.value == "true")
+                        case "mic":
+                            let wantMic = (item.value == "1" || item.value == "true")
+                            self.setMicEnabled(wantMic)
                         case "preset":
-                            if let raw = item.value, let p = EQPreset.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) {
+                            if let raw = item.value,
+                               let p = EQPreset.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) {
                                 self.applyPreset(p)
                             }
                         default:
@@ -536,6 +999,8 @@ final class AudioStreamServer: ObservableObject {
             "name": deviceName,
             "volume": Double(String(format: "%.2f", volume)) ?? 1.0,
             "muted": isMuted,
+            "micEnabled": micEnabled,
+            "micConnected": micClientConnected,
             "preset": selectedPreset.rawValue,
             "connected": isConnected,
             "codec": activeCodec.rawValue
@@ -556,7 +1021,7 @@ final class AudioStreamServer: ObservableObject {
     }
 
     static func getWiFiIPAddress() -> String? {
-        var address: String?
+        var fallbackAddress: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
@@ -567,7 +1032,7 @@ final class AudioStreamServer: ObservableObject {
             if (flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING),
                addr.sa_family == UInt8(AF_INET) {
                 let name = String(cString: ptr.pointee.ifa_name)
-                if name == "en0" {
+                if name.hasPrefix("en") {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(
                         ptr.pointee.ifa_addr,
@@ -578,12 +1043,17 @@ final class AudioStreamServer: ObservableObject {
                         socklen_t(0),
                         NI_NUMERICHOST
                     ) == 0 {
-                        address = String(cString: hostname)
-                        break
+                        let ip = String(cString: hostname)
+                        if name == "en0" {
+                            return ip
+                        }
+                        if fallbackAddress == nil {
+                            fallbackAddress = ip
+                        }
                     }
                 }
             }
         }
-        return address
+        return fallbackAddress
     }
 }
