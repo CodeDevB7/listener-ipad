@@ -1,11 +1,11 @@
 import SwiftUI
 import UIKit
 
-struct LiquidGlassCard<Content: View>: View {
+struct IPadCard<Content: View>: View {
     let cornerRadius: CGFloat
     let content: Content
 
-    init(cornerRadius: CGFloat = 26, @ViewBuilder content: () -> Content) {
+    init(cornerRadius: CGFloat = 20, @ViewBuilder content: () -> Content) {
         self.cornerRadius = cornerRadius
         self.content = content()
     }
@@ -14,39 +14,13 @@ struct LiquidGlassCard<Content: View>: View {
         content
             .padding(18)
             .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.09),
-                                    Color.white.opacity(0.02),
-                                    Color.black.opacity(0.14)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                }
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.45),
-                                Color.white.opacity(0.08),
-                                Color.white.opacity(0.22)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.1
-                    )
+                    .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
             )
-            .shadow(color: Color.black.opacity(0.35), radius: 20, x: 0, y: 12)
     }
 }
 
@@ -83,7 +57,7 @@ struct ContentView: View {
     private var accentColor: Color {
         if nightMode { return Color(red: 0.95, green: 0.45, blue: 0.22) }
         if server.isMuted { return .red }
-        return server.isConnected ? Color(red: 0.22, green: 0.92, blue: 0.56) : Color(red: 0.25, green: 0.84, blue: 1.0)
+        return server.isConnected ? Color.green : Color.blue
     }
 
     var body: some View {
@@ -92,31 +66,13 @@ struct ContentView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
 
-            // Ambient Liquid Glass Backdrop Orbs
-            ZStack {
-                Color(red: 0.03, green: 0.04, blue: 0.07).ignoresSafeArea()
-
-                Circle()
-                    .fill(nightMode
-                        ? Color(red: 0.45, green: 0.12, blue: 0.04).opacity(0.35)
-                        : (server.isConnected ? Color.green.opacity(0.28) : Color.cyan.opacity(0.30)))
-                    .frame(width: 460, height: 460)
-                    .blur(radius: 120)
-                    .offset(x: -170, y: -230)
-
-                Circle()
-                    .fill(nightMode
-                        ? Color(red: 0.30, green: 0.06, blue: 0.02).opacity(0.25)
-                        : (server.micEnabled ? Color.pink.opacity(0.28) : Color.indigo.opacity(0.32)))
-                    .frame(width: 480, height: 480)
-                    .blur(radius: 130)
-                    .offset(x: 190, y: 210)
-            }
-            .ignoresSafeArea()
+            // Native iPadOS System Grouped Dark Canvas
+            Color(UIColor.systemGroupedBackground)
+                .ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 20) {
-                    // Floating Liquid Glass Top Pill Bar
+                    // Native iPadOS Top Status & Action Bar
                     HStack(spacing: 10) {
                         HStack(spacing: 8) {
                             Circle()
@@ -130,8 +86,8 @@ struct ContentView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                        .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
 
                         Spacer()
 
@@ -140,8 +96,8 @@ struct ContentView: View {
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .foregroundColor(.white)
                                 .frame(width: 42, height: 42)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                                .background(Color(UIColor.secondarySystemGroupedBackground), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
                         }
 
                         Button(action: { toggleNightMode() }) {
@@ -149,8 +105,8 @@ struct ContentView: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(nightMode ? .orange : .white)
                                 .frame(width: 42, height: 42)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                                .background(Color(UIColor.secondarySystemGroupedBackground), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
                         }
 
                         Button(action: { withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { showEQ.toggle() } }) {
@@ -158,8 +114,8 @@ struct ContentView: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(showEQ ? accentColor : .white)
                                 .frame(width: 42, height: 42)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                                .background(Color(UIColor.secondarySystemGroupedBackground), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
                         }
                     }
                     .frame(maxWidth: 580)
@@ -194,8 +150,8 @@ struct ContentView: View {
                         .padding(.top, 10)
                     }
 
-                    // Liquid Glass Connection & Bonjour Card
-                    LiquidGlassCard {
+                    // Connection & Bonjour Card
+                    IPadCard {
                         VStack(spacing: 12) {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -235,8 +191,8 @@ struct ContentView: View {
                     }
                     .frame(maxWidth: 580)
 
-                    // External Mic Glass Card
-                    LiquidGlassCard {
+                    // External Mic Card
+                    IPadCard {
                         VStack(spacing: 10) {
                             Toggle(isOn: Binding(
                                 get: { server.micEnabled },
@@ -290,9 +246,9 @@ struct ContentView: View {
                     }
                     .frame(maxWidth: 580)
 
-                    // Expandable 5-Band EQ Liquid Glass Card
+                    // Expandable 5-Band EQ Card
                     if showEQ {
-                        LiquidGlassCard {
+                        IPadCard {
                             VStack(spacing: 14) {
                                 HStack {
                                     Text(l10n.t("eq_header"))
@@ -355,7 +311,7 @@ struct ContentView: View {
                     }
 
                     // Real System Volume & Smart Dock Wake Control Card
-                    LiquidGlassCard {
+                    IPadCard {
                         VStack(spacing: 14) {
                             HStack(spacing: 14) {
                                 Button(action: { server.isMuted.toggle() }) {
@@ -404,7 +360,7 @@ struct ContentView: View {
                 .padding(24)
             }
 
-            // First-Launch & On-Demand Liquid Glass Language Picker Overlay
+            // First-Launch & On-Demand iPadOS Language Picker Overlay
             if l10n.needsLanguageSelection || showLanguageSheet {
                 ZStack {
                     Color.black.opacity(0.68)
@@ -415,7 +371,7 @@ struct ContentView: View {
                             }
                         }
 
-                    LiquidGlassCard(cornerRadius: 28) {
+                    IPadCard(cornerRadius: 22) {
                         VStack(spacing: 16) {
                             Image(systemName: "globe")
                                 .font(.system(size: 32, weight: .medium))
