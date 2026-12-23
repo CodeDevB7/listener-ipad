@@ -70,16 +70,19 @@ final class AudioStreamServer: ObservableObject {
     private var pcmChunkBytes: Int { Int(framesPerBuffer) * Int(channels) * MemoryLayout<Int16>.size }
     private var adpcmChunkBytes: Int { Int(framesPerBuffer) }
 
-    // Audio engine & synchronization
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 5)
+    // Audio engine & synchronization (fresh engine per mode avoids RemoteIO <-> VoiceProcessingIO crashes)
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+    private var eqNode = AVAudioUnitEQ(numberOfBands: 5)
     private let engineLock = NSLock()
     private var isReconfiguringEngine: Bool = false
     private var audioFormat: AVAudioFormat!
     private var micTargetFormat: AVAudioFormat!
     private var micTapInstalled: Bool = false
     private var voiceProcessingActive: Bool = false
+    private var micConverter: AVAudioConverter?
+    private var micConverterInputFormat: AVAudioFormat?
+    private var engineConfigObserver: NSObjectProtocol?
 
     // Network listeners & connections
     private var audioListener: NWListener?
@@ -159,6 +162,10 @@ final class AudioStreamServer: ObservableObject {
             NotificationCenter.default.removeObserver(obs)
         }
         observers.removeAll()
+        if let cfgObs = engineConfigObserver {
+            NotificationCenter.default.removeObserver(cfgObs)
+            engineConfigObserver = nil
+        }
         pathMonitor?.cancel()
         stop()
     }
@@ -258,7 +265,15 @@ final class AudioStreamServer: ObservableObject {
             self?.handleRouteChange(note)
         }
 
-        let cfgObs = nc.addObserver(
+        observers = [interObs, routeObs]
+        attachEngineConfigObserver()
+    }
+
+    private func attachEngineConfigObserver() {
+        if let old = engineConfigObserver {
+            NotificationCenter.default.removeObserver(old)
+        }
+        engineConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
@@ -268,8 +283,6 @@ final class AudioStreamServer: ObservableObject {
                 self.reconfigureAudioPipeline(forMic: self.micEnabled)
             }
         }
-
-        observers = [interObs, routeObs, cfgObs]
     }
 
     private func handleAudioInterruption(_ notification: Notification) {
@@ -337,18 +350,27 @@ final class AudioStreamServer: ObservableObject {
         micStatusText = LocalizationManager.shared.t("mic_off_status")
     }
 
-    /// Safely tears down, reconfigures AVAudioSession + VoiceProcessingIO + graph connections, and restarts the engine.
+    /// Safely tears down the old engine, activates AVAudioSession FIRST, builds a fresh AVAudioEngine
+    /// (playback graph attached BEFORE VoiceProcessingIO), and installs a format-safe mic tap.
     private func reconfigureAudioPipeline(forMic: Bool) {
         engineLock.lock()
         isReconfiguringEngine = true
 
+        // 1. Tear down previous engine safely (disable VP before stop to avoid AURemoteIO teardown crash)
         if micTapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             micTapInstalled = false
         }
-
         playerNode.stop()
+        if voiceProcessingActive {
+            if #available(iOS 13.0, *) {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+            }
+            voiceProcessingActive = false
+        }
         engine.stop()
+        micConverter = nil
+        micConverterInputFormat = nil
 
         // Advance playback generation on networkQueue so stale completion callbacks are ignored
         networkQueue.async { [weak self] in
@@ -357,46 +379,52 @@ final class AudioStreamServer: ObservableObject {
             self.pendingBuffers = 0
         }
 
-        // Toggle hardware AEC + Noise Suppression while engine is stopped
-        // Guard with (forMic || voiceProcessingActive) so pure music mode never touches inputNode
+        // 2. Activate AVAudioSession FIRST (.playAndRecord + .voiceChat BEFORE touching inputNode!)
+        setupAudioSession(forMic: forMic)
+
+        // 3. Create a brand-new AVAudioEngine + nodes so CoreAudio never retains stale RemoteIO/VPIO format state
+        let newEngine = AVAudioEngine()
+        let newPlayer = AVAudioPlayerNode()
+        let newEQ = AVAudioUnitEQ(numberOfBands: 5)
+        for i in 0..<newEQ.bands.count {
+            let band = newEQ.bands[i]
+            band.filterType = .parametric
+            band.frequency = eqFrequencies[i]
+            band.bandwidth = 1.0
+            band.gain = i < eqGains.count ? eqGains[i] : 0.0
+            band.bypass = false
+        }
+
+        // 4. Attach & connect playback graph BEFORE enabling VoiceProcessingIO (required for hardware AEC)
+        newEngine.attach(newPlayer)
+        newEngine.attach(newEQ)
+        newEngine.connect(newPlayer, to: newEQ, format: audioFormat)
+        newEngine.connect(newEQ, to: newEngine.mainMixerNode, format: audioFormat)
+        newEngine.connect(newEngine.mainMixerNode, to: newEngine.outputNode, format: nil)
+        newEngine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
+
+        // 5. Enable hardware VoiceProcessingIO (AEC + Noise Suppression) ONLY when forMic == true
         var vpOk = false
-        if forMic || voiceProcessingActive {
+        if forMic {
             if #available(iOS 13.0, *) {
                 do {
-                    try engine.inputNode.setVoiceProcessingEnabled(forMic)
-                    vpOk = forMic
+                    try newEngine.inputNode.setVoiceProcessingEnabled(true)
+                    vpOk = true
                 } catch {
                     vpOk = false
                 }
             }
-        }
-        voiceProcessingActive = vpOk
-
-        // Switch audio session cleanly
-        setupAudioSession(forMic: forMic)
-
-        // Rebuild graph connections so CoreAudio negotiates output format cleanly after RemoteIO <-> VoiceProcessingIO switch
-        engine.disconnectNodeOutput(playerNode)
-        engine.disconnectNodeOutput(eqNode)
-        engine.disconnectNodeOutput(engine.mainMixerNode)
-
-        engine.connect(playerNode, to: eqNode, format: audioFormat)
-        engine.connect(eqNode, to: engine.mainMixerNode, format: audioFormat)
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
-        engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
-
-        // Install mic tap AFTER VoiceProcessingIO & AVAudioSession are configured
-        if forMic {
-            let inputNode = engine.inputNode
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            if hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
-               let converter = AVAudioConverter(from: hwFormat, to: micTargetFormat) {
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                    self?.handleMicAudioBuffer(buffer, converter: converter, hwRate: hwFormat.sampleRate)
-                }
-                micTapInstalled = true
+            // Use format: nil so CoreAudio supplies the exact native VPIO/hardware tap format (zero NSException risk)
+            newEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+                self?.handleMicAudioBuffer(buffer)
             }
+            micTapInstalled = true
         }
+
+        engine = newEngine
+        playerNode = newPlayer
+        eqNode = newEQ
+        voiceProcessingActive = vpOk
 
         engine.prepare()
         do {
@@ -408,10 +436,24 @@ final class AudioStreamServer: ObservableObject {
 
         isReconfiguringEngine = false
         engineLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.attachEngineConfigObserver()
+        }
     }
 
-    private func handleMicAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, hwRate: Double) {
-        let ratio = 48000.0 / hwRate
+    private func handleMicAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        let srcFormat = buffer.format
+        guard srcFormat.sampleRate > 0, srcFormat.channelCount > 0, buffer.frameLength > 0 else { return }
+
+        // Lazily create or recreate AVAudioConverter if the hardware/VPIO format changes
+        if micConverter == nil || micConverterInputFormat != srcFormat {
+            micConverter = AVAudioConverter(from: srcFormat, to: micTargetFormat)
+            micConverterInputFormat = srcFormat
+        }
+        guard let converter = micConverter else { return }
+
+        let ratio = 48000.0 / srcFormat.sampleRate
         let outFrames = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 256)
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: micTargetFormat, frameCapacity: outFrames) else { return }
 
@@ -456,7 +498,6 @@ final class AudioStreamServer: ObservableObject {
 
         micQueue.async { [weak self] in
             guard let self = self, let conn = self.activeMicConnection else { return }
-            // Drop frames if network is congested to prevent latency accumulation & memory growth
             if self.inFlightMicSends >= self.maxInFlightMicSends {
                 return
             }
